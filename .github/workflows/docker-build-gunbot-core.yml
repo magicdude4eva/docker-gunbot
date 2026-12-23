@@ -28,8 +28,7 @@ env:
   DOCKER_IMAGE: magicdude4eva/gunbot-colorised
   GUNBOT_DOWNLOAD_URL: https://www.gunbot.com/downloads/
   GUNBOT_CHECKSUMS_URL: https://gunthy.org/downloads/checksums.json
-  # "Full Install" bundle from the download page (binary + default configs);
-  # its sha256 is the "gunthy_linux.zip" key in checksums.json
+  # "Full Install" bundle from the download page (binary + default configs)
   GUNBOT_INSTALL_URL: https://gunthy.org/downloads/gunthy_linux.zip
 
 concurrency:
@@ -45,7 +44,7 @@ jobs:
       # Repo
       # ------------------------------------------------------------
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0  # allow committing CHANGELOG/README updates
 
@@ -63,8 +62,6 @@ jobs:
           echo "Fetching Gunbot version from $GUNBOT_CHECKSUMS_URL..."
           checksums=$(curl -sS --retry 3 --retry-delay 2 --user-agent "$UA" "$GUNBOT_CHECKSUMS_URL" || true)
           version=$(echo "$checksums" | jq -r '.version // empty' || true)
-          sha256=$(echo "$checksums" | jq -r '."gunthy_linux.zip" // empty' || true)
-          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
           if [ -z "$version" ]; then
             echo "Warning: checksums.json had no version, falling back to download page HTML"
             html_content=$(curl -sS --retry 3 --retry-delay 2 --user-agent "$UA" "$GUNBOT_DOWNLOAD_URL")
@@ -104,29 +101,39 @@ jobs:
             exists=false
           fi
 
-          # Never build unverified: a missing checksum or an implausible bundle fails the run.
-          # Upstream sometimes publishes checksums.json before the zip is re-uploaded, so a
-          # plausible bundle with another hash is skipped like an existing tag (retried next run).
-          expected="${{ steps.version.outputs.sha256 }}"
-          if [ "$exists" = "false" ]; then
-            if ! [[ "$expected" =~ ^[0-9a-f]{64}$ ]]; then
-              echo "::error title=Gunbot checksum missing::checksums.json has no valid sha256 for gunthy_linux.zip. Refusing to build $version unverified."
-              exit 1
-            fi
-            curl -fsSL --retry 3 --retry-delay 2 -o "$RUNNER_TEMP/gunthy.zip" "$GUNBOT_INSTALL_URL"
-            .github/scripts/verify_bundle.sh "$RUNNER_TEMP/gunthy.zip" gunthy-linux config.js autoconfig.json UTAconfig.json
-            actual=$(sha256sum "$RUNNER_TEMP/gunthy.zip" | cut -d' ' -f1)
-            rm -f "$RUNNER_TEMP/gunthy.zip"
-            if [ "$actual" != "$expected" ]; then
-              msg="Bundle for $version does not match checksums.json yet (expected $expected, got $actual). Skipping build."
-              echo "::warning title=Gunbot checksum mismatch::$msg"
-              echo "### ⚠️ Skipped: $msg" >> "$GITHUB_STEP_SUMMARY"
-              exists=true
-            else
-              echo "Bundle sha256 matches checksums.json: $actual"
-            fi
-          fi
           echo "exists=$exists" >> "$GITHUB_OUTPUT"
+
+      # checksums.json is on the same server as the bundle, so it cannot vouch for it:
+      # only bytes matching the reviewed pin in Dockerfile are accepted.
+      - name: Fetch and verify the pinned Gunbot bundle
+        if: steps.check.outputs.exists == 'false'
+        id: bundle
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          pinned_version=$(sed -nE 's/^ARG GUNBOT_VERSION="(v[0-9.]+)"$/\1/p' Dockerfile)
+          pinned_sha256=$(sed -nE 's/^ARG INSTALL_SHA256="([0-9a-f]{64})"$/\1/p' Dockerfile)
+          if [ -z "$pinned_version" ] || [ -z "$pinned_sha256" ]; then
+            echo "::error::No valid GUNBOT_VERSION/INSTALL_SHA256 pin found in Dockerfile"
+            exit 1
+          fi
+          if [ "$VERSION" != "$pinned_version" ]; then
+            echo "::error title=Gunbot bundle needs review::Upstream announces $VERSION but Dockerfile pins $pinned_version. Inspect the new bundle, then update GUNBOT_VERSION and INSTALL_SHA256."
+            exit 1
+          fi
+
+          curl -fsSL --retry 3 --retry-delay 2 -o "$RUNNER_TEMP/gunthy.zip" "$GUNBOT_INSTALL_URL"
+          actual=$(sha256sum "$RUNNER_TEMP/gunthy.zip" | cut -d' ' -f1)
+          if [ "$actual" != "$pinned_sha256" ]; then
+            echo "::error title=Gunbot bundle hash mismatch::$GUNBOT_INSTALL_URL has sha256 $actual, expected $pinned_sha256. Rejected."
+            exit 1
+          fi
+          .github/scripts/verify_bundle.sh "$RUNNER_TEMP/gunthy.zip" gunthy-linux config.js autoconfig.json UTAconfig.json
+          rm -f "$RUNNER_TEMP/gunthy.zip"
+          echo "Verified $GUNBOT_INSTALL_URL (sha256 $pinned_sha256)"
+          echo "sha256=$pinned_sha256" >> "$GITHUB_OUTPUT"
 
       # ------------------------------------------------------------
       # Telegram → changelog (tight window; only if building)
@@ -134,8 +141,7 @@ jobs:
       - name: Setup Python and jq
         if: steps.check.outputs.exists == 'false'
         run: |
-          python -m pip install --upgrade pip
-          pip install telethon
+          python -m pip install --require-hashes -r .github/scripts/requirements.txt
           sudo apt-get update -y
           sudo apt-get install -y jq
 
@@ -186,18 +192,18 @@ jobs:
       # ------------------------------------------------------------
       - name: Set up Docker Buildx
         if: steps.check.outputs.exists == 'false'
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to Docker Hub
         if: steps.check.outputs.exists == 'false'
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
       - name: Build and push Docker image
         if: steps.check.outputs.exists == 'false'
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/amd64
@@ -205,8 +211,9 @@ jobs:
           # Bust the cached download layer so each version fetches a fresh binary
           build-args: |
             INSTALL_URL=${{ env.GUNBOT_INSTALL_URL }}
-            CACHEBUST=${{ steps.version.outputs.version }}-${{ steps.version.outputs.sha256 }}
-            INSTALL_SHA256=${{ steps.version.outputs.sha256 }}
+            GUNBOT_VERSION=${{ steps.version.outputs.version }}
+            CACHEBUST=${{ steps.version.outputs.version }}-${{ steps.bundle.outputs.sha256 }}
+            INSTALL_SHA256=${{ steps.bundle.outputs.sha256 }}
           tags: |
             ${{ env.DOCKER_IMAGE }}:${{ steps.version.outputs.version }}
             ${{ env.DOCKER_IMAGE }}:latest
@@ -252,7 +259,7 @@ jobs:
       # ------------------------------------------------------------
       - name: Create GitHub Release
         if: steps.check.outputs.exists == 'false'
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           tag_name: ${{ steps.version.outputs.version }}
           name: Gunbot ${{ steps.version.outputs.version }}
@@ -274,7 +281,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Update Docker Hub README
         if: steps.check.outputs.exists == 'false' # only when you actually pushed a new tag
-        uses: peter-evans/dockerhub-description@v5
+        uses: peter-evans/dockerhub-description@1b9a80c056b620d92cedb9d9b5a223409c68ddfa # v5.0.0
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}   # use a Docker Hub access token

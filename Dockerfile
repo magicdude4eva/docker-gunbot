@@ -16,17 +16,18 @@
 # -----------------------------------------------------------------------------
 
 # ---- builder: fetch & unpack vendor bundle ----------------------------------
+# Reviewed bundle: CI reads both values from here and accepts nothing else.
+# To release a new Gunbot version, inspect the bundle, then update both together.
+ARG GUNBOT_VERSION="v31.7.8"
+ARG INSTALL_SHA256="214e3b6505e34efffadd072a33f155cf6d9e72b7981adf71713dece093ed85af"
+
 FROM debian:bookworm-slim AS builder
 
 ARG DEBIAN_FRONTEND=noninteractive
-# "Full Install" bundle (binary + default config.js, autoconfig.json, UTAconfig.json);
-# CI verifies it against the "gunthy_linux.zip" key in checksums.json.
+# "Full Install" bundle (binary + default config.js, autoconfig.json, UTAconfig.json).
 # The "executable only" gunthy-linux-x64.zip and the :3009/beta mirror can lag behind.
 ARG INSTALL_URL="https://gunthy.org/downloads/gunthy_linux.zip"
-# Expected sha256 of the zip; CI passes it, local builds look it up in checksums.json.
-# The build always verifies and fails if no checksum is available.
-ARG INSTALL_SHA256=""
-ARG CHECKSUMS_URL="https://gunthy.org/downloads/checksums.json"
+ARG INSTALL_SHA256
 ARG CACHEBUST=1
 ARG TARGETPLATFORM
 ARG TARGETARCH
@@ -38,11 +39,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /tmp/gunthy
 
-# Download, verify sha256, extract, drop the zip, check the binary is an ELF executable
+# Download, verify against the pin, extract, drop the zip, check the binary is an ELF executable
 RUN echo "cb=${CACHEBUST}" >/dev/null \
  && curl -fsSL -o /tmp/gunthy.zip "${INSTALL_URL}?cb=${CACHEBUST}" \
- && sha256="${INSTALL_SHA256:-$(curl -fsSL "${CHECKSUMS_URL}" | sed -nE 's/.*"gunthy_linux\.zip": *"([0-9a-f]{64})".*/\1/p')}" \
- && echo "${sha256}  /tmp/gunthy.zip" | sha256sum -c - \
+ && echo "${INSTALL_SHA256}  /tmp/gunthy.zip" | sha256sum -c - \
  && bsdtar -x -f /tmp/gunthy.zip \
  && rm -f /tmp/gunthy.zip \
  && [ "$(head -c 4 /tmp/gunthy/gunthy-linux | od -An -tx1 | tr -d ' ')" = "7f454c46" ] \
@@ -60,9 +60,12 @@ RUN find /tmp/gunthy -type f -name "index_osx.node" -delete \
 # ---- final: runtime only ----------------------------------------------------
 FROM debian:bookworm-slim
 
+ARG GUNBOT_VERSION
+
 # ----- OCI labels (populate via --build-arg) ---------------------------------
 LABEL org.opencontainers.image.title="Gunbot (Colorised)" \
       org.opencontainers.image.description="Debian-based Gunbot with colourised console, slim layers, and Synology-friendly defaults." \
+      org.opencontainers.image.version="${GUNBOT_VERSION}" \
       org.opencontainers.image.url="https://hub.docker.com/r/magicdude4eva/gunbot-colorised" \
       org.opencontainers.image.source="https://github.com/magicdude4eva/docker-gunbot" \
       org.opencontainers.image.documentation="https://github.com/magicdude4eva/docker-gunbot" \
