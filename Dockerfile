@@ -23,8 +23,10 @@ ARG DEBIAN_FRONTEND=noninteractive
 # CI verifies it against the "gunthy_linux.zip" key in checksums.json.
 # The "executable only" gunthy-linux-x64.zip and the :3009/beta mirror can lag behind.
 ARG INSTALL_URL="https://gunthy.org/downloads/gunthy_linux.zip"
-# Optional: expected sha256 of the zip (from checksums.json); verified when set
+# Expected sha256 of the zip; CI passes it, local builds look it up in checksums.json.
+# The build always verifies and fails if no checksum is available.
 ARG INSTALL_SHA256=""
+ARG CHECKSUMS_URL="https://gunthy.org/downloads/checksums.json"
 ARG CACHEBUST=1
 ARG TARGETPLATFORM
 ARG TARGETARCH
@@ -36,12 +38,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /tmp/gunthy
 
-# Download, verify (if checksum given), extract, drop the zip
+# Download, verify sha256, extract, drop the zip, check the binary is an ELF executable
 RUN echo "cb=${CACHEBUST}" >/dev/null \
  && curl -fsSL -o /tmp/gunthy.zip "${INSTALL_URL}?cb=${CACHEBUST}" \
- && if [ -n "${INSTALL_SHA256}" ]; then echo "${INSTALL_SHA256}  /tmp/gunthy.zip" | sha256sum -c -; fi \
+ && sha256="${INSTALL_SHA256:-$(curl -fsSL "${CHECKSUMS_URL}" | sed -nE 's/.*"gunthy_linux\.zip": *"([0-9a-f]{64})".*/\1/p')}" \
+ && echo "${sha256}  /tmp/gunthy.zip" | sha256sum -c - \
  && bsdtar -x -f /tmp/gunthy.zip \
  && rm -f /tmp/gunthy.zip \
+ && [ "$(head -c 4 /tmp/gunthy/gunthy-linux | od -An -tx1 | tr -d ' ')" = "7f454c46" ] \
  && chmod 0555 /tmp/gunthy/gunthy-linux
 
 # Conservative pruning (keeps runtime intact)
