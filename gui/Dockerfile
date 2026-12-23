@@ -9,7 +9,7 @@
 #
 # Features:
 #   - Fetches GUI bundle from gunthy.org (no .zip kept in layers)
-#   - Optional sha256 verification of the bundle (INSTALL_SHA256)
+#   - Mandatory sha256 verification against the pin below (INSTALL_SHA256)
 #   - Read-only app in /gunbot-gui, config file mounted at /gunbot-gui/config.json
 #   - Small font stack (fontconfig + DejaVu core) for UI text/charts
 #   - Clean apt layers; no apt-get upgrade; no recursive chmod/chown
@@ -27,12 +27,16 @@
 # -----------------------------------------------------------------------------
 
 # ---- builder: fetch & unpack GUI bundle -------------------------------------
+# Reviewed bundle: CI reads both values from here and accepts nothing else.
+# To release a new GUI version, inspect the bundle, then update both together.
+ARG GUI_VERSION="v31.0.3"
+ARG INSTALL_SHA256="468bda50c8e713054e029875dac7ef71ec845550280e089e924fe49b382e04db"
+
 FROM debian:bookworm-slim AS builder
 
 ARG DEBIAN_FRONTEND=noninteractive
-ARG GUI_INSTALL_URL="https://gunthy.org:3009/beta/gui-linux.zip"
-# Optional: expected sha256 of the zip (pinned by CI); verified when set
-ARG INSTALL_SHA256=""
+ARG GUI_INSTALL_URL="https://gunthy.org/downloads/beta/gui-linux.zip"
+ARG INSTALL_SHA256
 ARG CACHEBUST=1
 ARG TARGETPLATFORM
 ARG TARGETARCH
@@ -43,18 +47,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /tmp/gui
 
-# Download, verify (if checksum given), extract only the binary, drop the zip
+# Download, verify against the pin, extract only the binary, check it is an ELF executable
 RUN echo "cb=${CACHEBUST}" >/dev/null \
  && curl -fsSL -o /tmp/gui.zip "${GUI_INSTALL_URL}?cb=${CACHEBUST}" \
- && if [ -n "${INSTALL_SHA256}" ]; then echo "${INSTALL_SHA256}  /tmp/gui.zip" | sha256sum -c -; fi \
+ && echo "${INSTALL_SHA256}  /tmp/gui.zip" | sha256sum -c - \
  && bsdtar -x -f /tmp/gui.zip gui-linux \
  && rm -f /tmp/gui.zip \
+ && [ "$(head -c 4 /tmp/gui/gui-linux | od -An -tx1 | tr -d ' ')" = "7f454c46" ] \
  && chmod 0555 /tmp/gui/gui-linux
 
 # ---- final: runtime only -----------------------------------------------------
 FROM debian:bookworm-slim
 
-ARG GUI_VERSION=""
+ARG GUI_VERSION
 
 # ----- OCI labels (filled by build args) -------------------------------------
 LABEL org.opencontainers.image.title="Gunbot GUI" \

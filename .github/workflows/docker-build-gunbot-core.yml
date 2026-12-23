@@ -104,11 +104,17 @@ jobs:
             exists=false
           fi
 
-          # Upstream sometimes publishes checksums.json before the zip is re-uploaded.
-          # Verify before building; on mismatch skip like an existing tag (retried next run).
+          # Never build unverified: a missing checksum or an implausible bundle fails the run.
+          # Upstream sometimes publishes checksums.json before the zip is re-uploaded, so a
+          # plausible bundle with another hash is skipped like an existing tag (retried next run).
           expected="${{ steps.version.outputs.sha256 }}"
-          if [ "$exists" = "false" ] && [ -n "$expected" ]; then
+          if [ "$exists" = "false" ]; then
+            if ! [[ "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error title=Gunbot checksum missing::checksums.json has no valid sha256 for gunthy_linux.zip. Refusing to build $version unverified."
+              exit 1
+            fi
             curl -fsSL --retry 3 --retry-delay 2 -o "$RUNNER_TEMP/gunthy.zip" "$GUNBOT_INSTALL_URL"
+            .github/scripts/verify_bundle.sh "$RUNNER_TEMP/gunthy.zip" gunthy-linux config.js autoconfig.json UTAconfig.json
             actual=$(sha256sum "$RUNNER_TEMP/gunthy.zip" | cut -d' ' -f1)
             rm -f "$RUNNER_TEMP/gunthy.zip"
             if [ "$actual" != "$expected" ]; then

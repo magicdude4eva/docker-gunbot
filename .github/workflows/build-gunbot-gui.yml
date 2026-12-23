@@ -17,6 +17,7 @@ on:
     paths:
       - "gui/**"
       - ".github/workflows/build-gunbot-gui.yml"
+      - ".github/scripts/verify_bundle.sh"
 
 # Least-privilege but enough to create releases and read repo
 permissions:
@@ -26,7 +27,7 @@ env:
   DOCKER_IMAGE: magicdude4eva/gunbot-gui
   GUNBOT_DOWNLOAD_URL: https://www.gunbot.com/downloads/
   GUNBOT_CHECKSUMS_URL: https://gunthy.org/downloads/checksums.json
-  GUI_FALLBACK_URL: https://gunthy.org:3009/beta/gui-linux.zip
+  GUI_FALLBACK_URL: https://gunthy.org/downloads/beta/gui-linux.zip
 
 concurrency:
   group: gunbot-docker-gui-build
@@ -40,7 +41,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
 
-      - name: Extract Gunbot GUI version and download URL
+      - name: Extract Gunbot GUI version
         id: version
         shell: bash
         run: |
@@ -64,40 +65,8 @@ jobs:
           fi
           version="v$version"
 
-          # Download URL: Linux GUI link on the download page, fixed mirror as fallback
-          url=$(echo "$html_content" | grep -oP 'href="\Khttps://gunthy\.org[^"]*/gui-linux\.zip(?=")' | head -1 || true)
-          if [ -z "$url" ]; then
-            echo "Warning: GUI download link not found on download page, using $GUI_FALLBACK_URL"
-            url="$GUI_FALLBACK_URL"
-          fi
-          if ! [[ "$url" =~ ^https://gunthy\.org(:[0-9]+)?/ ]]; then
-            echo "Error: refusing download URL with unexpected host: $url"
-            exit 1
-          fi
-
-          # checksums.json has no hash for the GUI bundle, so pin the hash of
-          # what we download here; the Docker build verifies the same bytes.
-          curl -fsSL --retry 3 --retry-delay 2 -o gui.zip "$url"
-          size=$(stat -c %s gui.zip)
-          if [ "$size" -le 52428800 ]; then
-            echo "Error: GUI bundle is only $size bytes (expected > 50 MB)"
-            exit 1
-          fi
-          if ! unzip -Z1 gui.zip | grep -x 'gui-linux' >/dev/null; then
-            echo "Error: GUI bundle does not contain a gui-linux binary"
-            exit 1
-          fi
-          sha256=$(sha256sum gui.zip | cut -d' ' -f1)
-          rm -f gui.zip
-
           echo "Detected Gunbot GUI version: $version"
-          echo "Download URL: $url ($size bytes)"
-          echo "sha256: $sha256"
-          {
-            echo "version=$version"
-            echo "url=$url"
-            echo "sha256=$sha256"
-          } >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Check if version already exists on Docker Hub
         id: check
@@ -120,6 +89,56 @@ jobs:
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
 
+      # Upstream publishes no checksum for the GUI bundle, so only bytes matching
+      # the reviewed pin in gui/Dockerfile are accepted.
+      - name: Fetch and verify the pinned GUI bundle
+        if: steps.check.outputs.exists == 'false'
+        id: bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${{ steps.version.outputs.version }}"
+          pinned_version=$(sed -nE 's/^ARG GUI_VERSION="(v[0-9.]+)"$/\1/p' gui/Dockerfile)
+          pinned_sha256=$(sed -nE 's/^ARG INSTALL_SHA256="([0-9a-f]{64})"$/\1/p' gui/Dockerfile)
+          if [ -z "$pinned_version" ] || [ -z "$pinned_sha256" ]; then
+            echo "::error::No valid GUI_VERSION/INSTALL_SHA256 pin found in gui/Dockerfile"
+            exit 1
+          fi
+          if [ "$version" != "$pinned_version" ]; then
+            echo "::error title=GUI bundle needs review::Upstream announces $version but gui/Dockerfile pins $pinned_version. Inspect the new bundle, then update GUI_VERSION and INSTALL_SHA256."
+            exit 1
+          fi
+
+          UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+          html_content=$(curl -sS --retry 3 --retry-delay 2 --user-agent "$UA" "$GUNBOT_DOWNLOAD_URL" || true)
+          page_url=$(echo "$html_content" | grep -oP 'href="\Khttps://gunthy\.org(:[0-9]+)?/[^"]*gui-linux\.zip(?=")' | head -1 || true)
+
+          # Use the first source whose bytes match the pin
+          url=""
+          for candidate in $page_url "$GUI_FALLBACK_URL"; do
+            if ! curl -fsSL --retry 3 --retry-delay 2 -o "$RUNNER_TEMP/gui.zip" "$candidate"; then
+              echo "::warning::Download failed: $candidate"
+              continue
+            fi
+            actual=$(sha256sum "$RUNNER_TEMP/gui.zip" | cut -d' ' -f1)
+            if [ "$actual" = "$pinned_sha256" ]; then
+              .github/scripts/verify_bundle.sh "$RUNNER_TEMP/gui.zip" gui-linux
+              rm -f "$RUNNER_TEMP/gui.zip"
+              url="$candidate"
+              break
+            fi
+            echo "::warning title=GUI bundle hash mismatch::$candidate has sha256 $actual, expected $pinned_sha256. Rejected."
+          done
+          if [ -z "$url" ]; then
+            echo "::error::No source serves the pinned GUI bundle for $version"
+            exit 1
+          fi
+          echo "Verified $url (sha256 $pinned_sha256)"
+          {
+            echo "url=$url"
+            echo "sha256=$pinned_sha256"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Set up Docker Buildx
         if: steps.check.outputs.exists == 'false'
         uses: docker/setup-buildx-action@v4
@@ -140,10 +159,10 @@ jobs:
           push: true
           # Bust the cached download layer whenever the version or bundle changes
           build-args: |
-            GUI_INSTALL_URL=${{ steps.version.outputs.url }}
+            GUI_INSTALL_URL=${{ steps.bundle.outputs.url }}
             GUI_VERSION=${{ steps.version.outputs.version }}
-            CACHEBUST=${{ steps.version.outputs.version }}-${{ steps.version.outputs.sha256 }}
-            INSTALL_SHA256=${{ steps.version.outputs.sha256 }}
+            CACHEBUST=${{ steps.version.outputs.version }}-${{ steps.bundle.outputs.sha256 }}
+            INSTALL_SHA256=${{ steps.bundle.outputs.sha256 }}
           tags: |
             ${{ env.DOCKER_IMAGE }}:${{ steps.version.outputs.version }}
             ${{ env.DOCKER_IMAGE }}:latest
@@ -170,8 +189,8 @@ jobs:
             - ${{ env.DOCKER_IMAGE }}:latest
 
             ### 🔒 Bundle
-            - Source: ${{ steps.version.outputs.url }}
-            - sha256: `${{ steps.version.outputs.sha256 }}`
+            - Source: ${{ steps.bundle.outputs.url }}
+            - sha256: `${{ steps.bundle.outputs.sha256 }}`
 
             ### 🔗 Links
             - Docker Hub: https://hub.docker.com/r/${{ env.DOCKER_IMAGE }}
